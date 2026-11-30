@@ -1,0 +1,85 @@
+name: Exact source November 30 validation
+
+on:
+  push:
+    branches: [codex/validate-explorer-extra-20261130]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - name: explorer-bond-clock
+            sha: 4faa38746eeadeaa31c2f1788bea3a4d117a8472
+          - name: explorer-portfolio-policy
+            sha: c451e7856076c4cee66924c524e397aae4da0f86
+          - name: explorer-dataset-threshold
+            sha: f2299504d8e4b21f8a9f5c75765925c3feb46084
+          - name: explorer-arbitration-policy
+            sha: 267d12e8fee6351087443ab2033208423a66846f
+          - name: explorer-attestation-snapshot
+            sha: bb0949e21afcd5b36ccd0a11a92faef6b709fd14
+          - name: explorer-session-snapshot
+            sha: 9c90f73e08d83ec1623873f5b8b03c892dec8e69
+          - name: explorer-bundle-snapshot
+            sha: 3bda2454c87cd746d95615090b0313bcac26cf29
+          - name: explorer-export-network
+            sha: 022234b3b79e6b1556606a0496848031991aaefa
+          - name: explorer-gas-inputs
+            sha: 4c52308528ddfc64ea9c191eab65f295f63355d8
+          - name: explorer-anomaly-history
+            sha: 17bd6a8a5b1866c996b435a50218a89fa5dd3624
+          - name: explorer-dispute-window
+            sha: 8d332b34f4d91a0cc8a805a9b34a50d58bebf842
+          - name: explorer-cross-receipt-snapshot
+            sha: 0874f2c34ad999ff98e7b1fa24b332d77fe07eca
+          - name: explorer-subscription-period
+            sha: d39dec2103bb744124811d1904bf4176f367ec7d
+          - name: explorer-vault-snapshot
+            sha: 8d5ff6c0b20c8e032e36cb2a7ffd8edfc5ba6815
+          - name: explorer-insurance-snapshot
+            sha: 2ff48ffe1d6691e294d4652fc4185b29ad612247
+          - name: explorer-throughput-future
+            sha: b9b030c869b9013ae7b39f6c485008f388034fb2
+          - name: explorer-audit-timestamp
+            sha: ced7a452fde15bdfd18567169856bdc6f124d442
+          - name: explorer-invoice-atomic
+            sha: 6655d7304b38132b39df19e0ac767f99f3a00062
+          - name: combined
+            sha: 4baece23ce5528ca11db8497c6923dab1499b986
+          - name: explorerCompatibility
+            sha: bc72fe17ad04edac037d0c3b7676be24f030b78b
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.sha }}
+      - name: Verify exact source commit
+        run: test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
+      - run: npm test
+      - run: npm run build
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
