@@ -1,0 +1,98 @@
+name: Exact diagnostic stream source validation
+
+on:
+  push:
+    branches: [codex/validate-explorer-diagnostic-stream-20261205]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: b07fffc9ab056a50651e4fb189c30aee2f06b269
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "b07fffc9ab056a50651e4fb189c30aee2f06b269"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Preserve manifests and disclose existing production audit findings
+        env:
+          BASE_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
+        run: |
+          git fetch origin "$BASE_SHA" --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          for(const p of ['package.json','package-lock.json']) assert.deepEqual(readFileSync(p),execFileSync('git',['show',`${process.env.BASE_SHA}:${p}`]));
+          const q=spawnSync('npm',['audit','--omit=dev','--json'],{encoding:'utf8'});
+          assert.ok(q.status===0||q.status===1,q.stderr);
+          const audit=JSON.parse(q.stdout);
+          assert.ok(!audit.error&&audit.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT '+JSON.stringify({commandExit:q.status,vulnerabilities:audit.metadata.vulnerabilities}));
+          console.log('Both manifests match main. The canonical workflow has no audit-zero gate; existing findings are disclosed, not fixed here.');
+          JS
+      - name: Reproduce diagnostic stream regression with identical final fixture
+        env:
+          BASE_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
+        run: |
+          python3 <<'PY'
+          """在同一已安装环境比较原始与修复源码，最后恢复精确提交再运行Docker门禁。"""
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          source = Path('src/services/testnet-checks.ts')
+          fixture = Path('tests/diagnostic-stream-limit.test.ts')
+          saved = source.read_bytes()
+          fixture_blob = subprocess.check_output(['git', 'hash-object', str(fixture)], text=True).strip()
+
+          def observe(label):
+              q = subprocess.run(['node', '--import', 'tsx', '--test', '--test-reporter=tap', str(fixture)], capture_output=True, text=True)
+              print(q.stdout, end='')
+              print(q.stderr, end='')
+              result = {name: int(re.search(r'(?m)^# ' + name + r' (\d+)\s*$', q.stdout)[1]) for name in ['tests', 'pass', 'fail', 'skipped']}
+              expected = {'tests': 7, 'pass': 7 if label == 'FIXED' else 4, 'fail': 0 if label == 'FIXED' else 3, 'skipped': 0}
+              assert result == expected, (label, result)
+              assert q.returncode == (0 if label == 'FIXED' else 1)
+              if label == 'ORIGINAL':
+                  assert q.stdout.count("code: 'ERR_ASSERTION'") == 3
+                  assert re.search(r'(?m)^not ok 1 - oversized diagnostic streams', q.stdout)
+                  assert re.search(r'(?m)^not ok 2 - facilitator diagnostics', q.stdout)
+                  assert re.search(r'(?m)^not ok 3 - RPC diagnostics', q.stdout)
+              result.update(sourceBlob=subprocess.check_output(['git', 'hash-object', str(source)], text=True).strip(), testBlob=fixture_blob, commandExit=q.returncode)
+              print('DIAGNOSTIC_' + label + ' ' + json.dumps(result), flush=True)
+
+          observe('FIXED')
+          try:
+              source.write_bytes(subprocess.check_output(['git', 'show', os.environ['BASE_SHA'] + ':' + str(source)]))
+              observe('ORIGINAL')
+          finally:
+              source.write_bytes(saved)
+          assert subprocess.check_output(['git', 'hash-object', str(fixture)], text=True).strip() == fixture_blob
+          subprocess.run(['git', 'diff', '--exit-code'], check=True)
+          print('Exact fixed source and identical regression fixture restored.', flush=True)
+          PY
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
