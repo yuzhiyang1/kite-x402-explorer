@@ -1,0 +1,95 @@
+name: Exact existing SLA128 fixture validation
+
+on:
+  push:
+    branches: [codex/validate-sla128-fixture-20261205]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (explorer-sla128-fixture)
+    strategy:
+      matrix:
+        include:
+          - key: explorer-sla128-fixture
+            source: 4ec98de7a189b369e9db480a2f03ddbc222c8356
+            module: src/lib/agent-sla-oracle.ts
+            fixture: tests/sla-record-isolation.test.ts
+            total: 3
+            passed: 0
+            failed: 3
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ matrix.source }}
+      - name: Verify exact source commit
+        run: test "$(git rev-parse HEAD)" = "${{ matrix.source }}"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Preserve original dependency manifests and report existing audit findings
+        env:
+          BASE_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
+        run: |
+          git fetch origin "$BASE_SHA" --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {execFileSync, spawnSync} from 'node:child_process';
+          for (const file of ['package.json', 'package-lock.json']) {
+            assert.deepEqual(readFileSync(file), execFileSync('git', ['show', `${process.env.BASE_SHA}:${file}`]));
+          }
+          const audit = spawnSync('npm', ['audit', '--omit=dev', '--json'], {encoding:'utf8'});
+          assert.ok(audit.status === 0 || audit.status === 1, audit.stderr);
+          const report = JSON.parse(audit.stdout);
+          assert.ok(!report.error && report.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT ' + JSON.stringify({commandExit:audit.status, vulnerabilities:report.metadata.vulnerabilities}));
+          console.log('The canonical workflow has no audit gate; existing findings are reported, not claimed fixed. Both dependency manifests match the actual base.');
+          JS
+      - name: Original business source with unchanged final regression tests
+        env:
+          BASE_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
+          SOURCE_PATH: ${{ matrix.module }}
+          FIXTURE_PATH: ${{ matrix.fixture }}
+          ORIGINAL_TOTAL: ${{ matrix.total }}
+          ORIGINAL_PASSED: ${{ matrix.passed }}
+          ORIGINAL_FAILED: ${{ matrix.failed }}
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync, writeFileSync} from 'node:fs';
+          import {execFileSync, spawnSync} from 'node:child_process';
+          const path = process.env.SOURCE_PATH;
+          const fixed = readFileSync(path);
+          try {
+            writeFileSync(path, execFileSync('git', ['show', `${process.env.BASE_SHA}:${path}`]));
+            const result = spawnSync(process.execPath, ['--import', 'tsx', '--test', process.env.FIXTURE_PATH], {encoding:'utf8'});
+            process.stdout.write(result.stdout);
+            process.stderr.write(result.stderr);
+            assert.equal(result.status, 1);
+            for (const [label, value] of [['tests',process.env.ORIGINAL_TOTAL],['pass',process.env.ORIGINAL_PASSED],['fail',process.env.ORIGINAL_FAILED]]) {
+              assert.ok(new RegExp('^# ' + label + ' ' + value + '$','m').test(result.stdout));
+            }
+          } finally { writeFileSync(path, fixed); }
+          execFileSync('git', ['diff', '--exit-code', '--', path], {stdio:'inherit'});
+          JS
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
