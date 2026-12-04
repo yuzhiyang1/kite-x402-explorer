@@ -1,0 +1,55 @@
+name: Exact Explorer signer notification source validation
+
+on:
+  push:
+    branches: [codex/validate-explorer-signer-stability-20261205]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: a3934e3e34ed198577d82ad5a9f9ba5b6ed0d24f
+      - name: Verify exact source
+        run: test "$(git rev-parse HEAD)" = "a3934e3e34ed198577d82ad5a9f9ba5b6ed0d24f"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Preserve manifests and disclose existing production audit findings
+        env:
+          BASE_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
+        run: |
+          git fetch origin "$BASE_SHA" --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          for(const p of ['package.json','package-lock.json']) assert.deepEqual(readFileSync(p),execFileSync('git',['show',`${process.env.BASE_SHA}:${p}`]));
+          const q=spawnSync('npm',['audit','--omit=dev','--json'],{encoding:'utf8'});
+          assert.ok(q.status===0||q.status===1,q.stderr);
+          const audit=JSON.parse(q.stdout);
+          assert.ok(!audit.error&&audit.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT '+JSON.stringify({commandExit:q.status,vulnerabilities:audit.metadata.vulnerabilities}));
+          console.log('Both manifests match main. The canonical workflow has no audit-zero gate; existing findings are disclosed and not fixed here.');
+          JS
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
