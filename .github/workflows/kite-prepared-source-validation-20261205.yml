@@ -9,6 +9,7 @@ permissions:
 
 jobs:
   verify:
+    name: verify (${{ matrix.key }})
     strategy:
       fail-fast: false
       matrix:
@@ -51,15 +52,15 @@ jobs:
       - run: npm run build
       - name: Preserve original dependency manifests and report existing audit findings
         env:
-          9cfcda622b8e7757a302c586c2a0f0b8aedce9ba_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
+          BASE_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
         run: |
-          git fetch origin "$9cfcda622b8e7757a302c586c2a0f0b8aedce9ba_SHA" --depth=1
+          git fetch origin "$BASE_SHA" --depth=1
           node --input-type=module <<'JS'
           import assert from 'node:assert/strict';
           import {readFileSync} from 'node:fs';
           import {execFileSync, spawnSync} from 'node:child_process';
           for (const file of ['package.json', 'package-lock.json']) {
-            assert.deepEqual(readFileSync(file), execFileSync('git', ['show', `${process.env.9cfcda622b8e7757a302c586c2a0f0b8aedce9ba_SHA}:${file}`]));
+            assert.deepEqual(readFileSync(file), execFileSync('git', ['show', `${process.env.BASE_SHA}:${file}`]));
           }
           const audit = spawnSync('npm', ['audit', '--omit=dev', '--json'], {encoding:'utf8'});
           assert.ok(audit.status === 0 || audit.status === 1, audit.stderr);
@@ -70,7 +71,7 @@ jobs:
           JS
       - name: Original business source with unchanged final regression tests
         env:
-          9cfcda622b8e7757a302c586c2a0f0b8aedce9ba_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
+          BASE_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
           SOURCE_PATH: ${{ matrix.module }}
           FIXTURE_PATH: ${{ matrix.fixture }}
           ORIGINAL_TOTAL: ${{ matrix.total }}
@@ -84,7 +85,7 @@ jobs:
           const path = process.env.SOURCE_PATH;
           const fixed = readFileSync(path);
           try {
-            writeFileSync(path, execFileSync('git', ['show', `${process.env.9cfcda622b8e7757a302c586c2a0f0b8aedce9ba_SHA}:${path}`]));
+            writeFileSync(path, execFileSync('git', ['show', `${process.env.BASE_SHA}:${path}`]));
             const result = spawnSync(process.execPath, ['--import', 'tsx', '--test', process.env.FIXTURE_PATH], {encoding:'utf8'});
             process.stdout.write(result.stdout);
             process.stderr.write(result.stderr);
