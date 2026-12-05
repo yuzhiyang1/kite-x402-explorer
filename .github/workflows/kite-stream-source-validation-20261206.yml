@@ -1,0 +1,86 @@
+name: Exact streaming verifier source validation
+
+on:
+  push:
+    branches: [codex/validate-stream-verifier-source-20261206]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 2aa9eb5b41577d7bea8398ac01b5f177d0c3487b
+      - name: Verify exact reviewed source commit
+        run: test "$(git rev-parse HEAD)" = "2aa9eb5b41577d7bea8398ac01b5f177d0c3487b"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Report existing dependency findings without changing manifests
+        env:
+          BASE_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
+        run: |
+          git fetch origin "$BASE_SHA" --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {execFileSync, spawnSync} from 'node:child_process';
+          for (const path of ['package.json', 'package-lock.json']) {
+            assert.deepEqual(readFileSync(path), execFileSync('git', ['show', `${process.env.BASE_SHA}:${path}`]));
+          }
+          const result = spawnSync('npm', ['audit', '--omit=dev', '--json'], {encoding:'utf8'});
+          assert.ok(result.status === 0 || result.status === 1, result.stderr);
+          const report = JSON.parse(result.stdout);
+          assert.ok(!report.error && report.metadata?.vulnerabilities);
+          console.log('EXISTING_DEPENDENCY_AUDIT ' + JSON.stringify({exit:result.status,vulnerabilities:report.metadata.vulnerabilities}));
+          JS
+      - name: Replay original source with the unchanged final fixture
+        env:
+          BASE_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
+        run: |
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          const path = 'src/lib/payment-streaming-settlement.ts';
+          const fixture = 'tests/stream-verifier-result.test.ts';
+          const fixed = readFileSync(path);
+          const original = execFileSync('git', ['show', `${process.env.BASE_SHA}:${path}`]);
+          try {
+            writeFileSync(path, original);
+            const result = spawnSync(process.execPath, ['--import','tsx','--test',fixture], {encoding:'utf8'});
+            process.stdout.write(result.stdout); process.stderr.write(result.stderr);
+            assert.equal(result.status, 1);
+            for (const [label, expected] of [['tests',8],['pass',3],['fail',5],['skipped',0],['cancelled',0]]) {
+              assert.ok(new RegExp('^# '+label+' '+expected+'$','m').test(result.stdout), label);
+            }
+          } finally { writeFileSync(path, fixed); }
+          execFileSync('git', ['diff','--exit-code','--',path], {stdio:'inherit'});
+          const restored = spawnSync(process.execPath, ['--import','tsx','--test',fixture], {encoding:'utf8'});
+          process.stdout.write(restored.stdout); process.stderr.write(restored.stderr);
+          assert.equal(restored.status, 0);
+          for (const [label, expected] of [['tests',8],['pass',8],['fail',0],['skipped',0],['cancelled',0]]) {
+            assert.ok(new RegExp('^# '+label+' '+expected+'$','m').test(restored.stdout), label);
+          }
+          execFileSync('git', ['diff','--exit-code'], {stdio:'inherit'});
+          JS
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
