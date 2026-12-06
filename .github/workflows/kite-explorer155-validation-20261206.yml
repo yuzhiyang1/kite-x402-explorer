@@ -1,0 +1,86 @@
+name: Exact Explorer155 proof snapshot validation
+
+on:
+  push:
+    branches: [codex/validate-explorer155-snapshot-20261206]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 5cecd270df599ebe5e50d38dbfdd6534f3e893a2
+      - name: Verify exact reviewed source commit
+        run: test "$(git rev-parse HEAD)" = "5cecd270df599ebe5e50d38dbfdd6534f3e893a2"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Report unchanged baseline dependency findings
+        env:
+          BASE_SHA: 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba
+        run: |
+          git fetch origin "$BASE_SHA" --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync} from 'node:fs';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          for (const p of ['package.json','package-lock.json']) assert.deepEqual(readFileSync(p),execFileSync('git',['show',`${process.env.BASE_SHA}:${p}`]));
+          const q=spawnSync('npm',['audit','--omit=dev','--json'],{encoding:'utf8'});
+          assert.ok(q.status===0||q.status===1,q.stderr);
+          const report=JSON.parse(q.stdout); assert.ok(!report.error&&report.metadata?.vulnerabilities);
+          console.log('EXPLORER155_AUDIT '+JSON.stringify({exit:q.status,vulnerabilities:report.metadata.vulnerabilities}));
+          JS
+      - name: Replay previous155 with identical final ten tests
+        env:
+          PREVIOUS_SHA: 5164c06dea4b41baf592759762abd324acd95a5d
+          SOURCE_SHA: 5cecd270df599ebe5e50d38dbfdd6534f3e893a2
+        run: |
+          git fetch origin "$PREVIOUS_SHA" --depth=1
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import {readFileSync,writeFileSync} from 'node:fs';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          const git=(...args)=>execFileSync('git',args,{encoding:'utf8'}).trim();
+          const path='src/lib/semantic-cache-oracle.ts', fixture='tests/semantic-cache-time-validation.test.ts';
+          assert.equal(git('rev-parse','HEAD'),process.env.SOURCE_SHA);
+          const fixed=readFileSync(path), final=readFileSync(fixture);
+          function execute(label,expected){
+            const q=spawnSync(process.execPath,['--import','tsx','--test',fixture],{encoding:'utf8'});
+            process.stdout.write(q.stdout);process.stderr.write(q.stderr);
+            assert.equal(q.status,label==='previous'?1:0);
+            const counts={};for(const [key,value] of Object.entries(expected)){
+              const match=q.stdout.match(new RegExp('^# '+key+' ([0-9]+)$','m'));assert.ok(match,key);
+              counts[key]=Number(match[1]);assert.equal(counts[key],value,key);
+            }
+            assert.deepEqual(readFileSync(fixture),final);
+            console.log('EXPLORER155_'+label.toUpperCase()+' '+JSON.stringify({source:process.env.SOURCE_SHA,previous:process.env.PREVIOUS_SHA,
+              counts,sourceBlob:git('hash-object',path),fixtureBlob:git('hash-object',fixture)}));
+          }
+          try{
+            writeFileSync(path,execFileSync('git',['show',`${process.env.PREVIOUS_SHA}:${path}`]));
+            execute('previous',{tests:10,pass:7,fail:3,skipped:0,cancelled:0});
+          }finally{writeFileSync(path,fixed);}
+          execute('restored',{tests:10,pass:10,fail:0,skipped:0,cancelled:0});
+          execFileSync('git',['diff','--exit-code'],{stdio:'inherit'});
+          JS
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
