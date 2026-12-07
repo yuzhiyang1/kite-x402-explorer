@@ -1,0 +1,68 @@
+name: Exact service health own-property source validation
+
+on:
+  push:
+    branches: [codex/validate-service-health-own-properties-20261207]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 59938dec96885129b969321b531837efa6480a73
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "59938dec96885129b969321b531837efa6480a73"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - name: Replay original and fixed actual components with identical regression tests
+        run: |
+          git fetch origin 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba --depth=1
+          node --input-type=module <<'HEALTH_OWN_JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { execFileSync, spawnSync } from 'node:child_process';
+          const paths = ['src/App.tsx', 'src/components/directory/DirectoryView.tsx'];
+          const fixed = paths.map(path => readFileSync(path));
+          function focused(mode, expectedStatus, expectedPass, expectedFail) {
+            const result = spawnSync(process.execPath, ['--import', 'tsx', '--test', 'tests/service-health-own-properties.test.ts'], { encoding: 'utf8' });
+            process.stdout.write(result.stdout);
+            process.stderr.write(result.stderr);
+            assert.equal(result.signal, null);
+            assert.equal(result.status, expectedStatus);
+            for (const [label, count] of Object.entries({tests: 4, pass: expectedPass, fail: expectedFail, skipped: 0, cancelled: 0})) {
+              assert.match(result.stdout, new RegExp('^# ' + label + ' ' + count + '\\s*$', 'm'));
+            }
+            console.log(JSON.stringify({mode, tests: 4, pass: expectedPass, fail: expectedFail, skipped: 0, actualComponents: true, identicalFinalTestFixture: true}));
+          }
+          try {
+            for (const path of paths) writeFileSync(path, execFileSync('git', ['show', '9cfcda622b8e7757a302c586c2a0f0b8aedce9ba:' + path]));
+            focused('original', 1, 2, 2);
+          } finally {
+            paths.forEach((path, index) => writeFileSync(path, fixed[index]));
+          }
+          execFileSync('git', ['diff', '--exit-code', '--', ...paths], {stdio: 'inherit'});
+          focused('fixed', 0, 4, 0);
+          execFileSync('git', ['diff', '--exit-code'], {stdio: 'inherit'});
+          HEALTH_OWN_JS
+      - run: npm test
+      - run: npm run build
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
