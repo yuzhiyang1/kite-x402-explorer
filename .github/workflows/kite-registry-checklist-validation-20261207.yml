@@ -1,0 +1,98 @@
+name: Exact registry checklist source validation
+
+on:
+  push:
+    branches: [codex/validate-registry-checklist-source-20261207]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 42f0368944f98d1cad9e4345eb7f3951249b837a
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "42f0368944f98d1cad9e4345eb7f3951249b837a"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - name: Verify actual original and fixed registry templates without networking
+        run: |
+          mkdir -p .validation
+          git fetch origin 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba --depth=1
+          git show 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba:src/components/builder/PRSubmissionModal.tsx > .validation/OriginalModal.tsx
+          cat > .validation/render.mjs <<'CHECKLIST_JS'
+          // 用真实 React 组件和注册样例渲染模板；只检查产品展示与复制内容共享的变量，不运行付款。
+          import assert from 'node:assert/strict';
+          import { createRequire } from 'node:module';
+          import { readFileSync, writeFileSync } from 'node:fs';
+          import { dirname, join } from 'node:path';
+          import { fileURLToPath, pathToFileURL } from 'node:url';
+
+          const root=process.cwd();
+          const output=dirname(fileURLToPath(import.meta.url));
+          const mode=process.argv[2];
+          assert.ok(['before','fixed'].includes(mode));
+          const require=createRequire(join(root,'package.json'));
+          const React=require('react');
+          const {renderToStaticMarkup}=require('react-dom/server');
+          let httpCalls=0;
+          globalThis.fetch=async()=>{httpCalls++;throw new Error('No networking in template verification');};
+          const componentPath=process.argv[3] ?? 'src/components/builder/PRSubmissionModal.tsx';
+          const {PRSubmissionModal}=await import(pathToFileURL(join(root,componentPath)).href);
+          const {INITIAL_SERVICES}=await import(pathToFileURL(join(root,'src/services/sample-services.ts')).href);
+          const manifest=INITIAL_SERVICES[0];
+          const html=renderToStaticMarkup(React.createElement(PRSubmissionModal,{isOpen:true,onClose:()=>{},manifest,yamlContent:'schema: 1\n'}));
+          const source=readFileSync(join(root,'src/components/builder/PRSubmissionModal.tsx'),'utf8');
+          // 两处使用同一份prBody，未改复制处理器；不把服务端渲染冒充真实系统剪贴板验收。
+          assert.ok(source.includes('navigator.clipboard.writeText(prBody)'));
+          assert.ok(source.includes('{prBody}'));
+          assert.equal(httpCalls,0);
+          assert.ok(html.includes('- [x] Manifest conforms to'));
+          const statements=['Tested in Kite x402 Explorer','Endpoints respond with valid HTTP 402 challenge when unpaid'];
+          const checked=statements.filter(text=>html.includes('- [x] '+text)).length;
+          const unchecked=statements.filter(text=>html.includes('- [ ] '+text)).length;
+          if(mode==='before') assert.equal(checked,2);
+          else {
+            assert.equal(checked,0);
+            assert.equal(unchecked,2);
+            const before=readFileSync(join(output,'before-render.html'),'utf8');
+            const expected=statements.reduce((text,item)=>text.replace('- [x] '+item,'- [ ] '+item),before);
+            assert.equal(html,expected,'其余页面与生成资料应完全保留');
+          }
+          writeFileSync(join(output,mode+'-render.html'),html);
+          const result={mode,actualComponent:true,actualDemoManifest:manifest.name,uncheckedRuntimeClaims:unchecked,checkedRuntimeClaims:checked,httpCalls,sharedDisplayedAndCopiedBinding:true,realClipboardClaimed:false,otherRenderedContentUnchanged:mode==='fixed'};
+          writeFileSync(join(output,mode+'-render.json'),JSON.stringify(result,null,2)+'\n');
+          console.log(JSON.stringify(result));
+          CHECKLIST_JS
+          node --import tsx .validation/render.mjs before .validation/OriginalModal.tsx
+          node --import tsx .validation/render.mjs fixed
+          git diff --exit-code
+      - run: npm test
+      - run: npm run build
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
+      - name: Save actual template rendering evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: registry-checklist-render-evidence
+          path: |
+            .validation/*-render.json
+            .validation/*-render.html
