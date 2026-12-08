@@ -1,0 +1,92 @@
+name: Exact milestone duration source validation
+
+on:
+  push:
+    branches: [codex/validate-milestone-duration-20261208]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 6482fb1df3e60d8a1cb894787624d7d76d872a19
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "6482fb1df3e60d8a1cb894787624d7d76d872a19"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - name: Replay identical milestone duration regressions
+        run: |
+          git fetch origin 9cfcda622b8e7757a302c586c2a0f0b8aedce9ba --depth=1
+          node --input-type=module <<'DURATION_REPLAY_JS'
+          import assert from 'node:assert/strict';
+          import {createHash} from 'node:crypto';
+          import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+          import {execFileSync,spawnSync} from 'node:child_process';
+          mkdirSync('.validation',{recursive:true});
+          const path='src/lib/task-milestone-escrow.ts';
+          const fixed=readFileSync(path);
+          const fixture='tests/milestone-duration.test.ts';
+          const digest=createHash('sha256').update(readFileSync(fixture)).digest('hex');
+          function verify(mode,status,pass,fail) {
+            const q=spawnSync('node',['--import','tsx','--test',fixture],{encoding:'utf8'});
+            process.stdout.write(q.stdout);process.stderr.write(q.stderr);
+            assert.equal(q.signal,null);assert.equal(q.status,status);
+            const text=q.stdout+q.stderr;
+            for(const [key,n] of [['tests',9],['pass',pass],['fail',fail],['skipped',0],['cancelled',0]]) assert.match(text,new RegExp('^# '+key+' '+n+'$','m'));
+            const result={mode,tests:9,pass,fail,sameFinalFixture:true,fixtureSHA256:digest,localModelOnly:true,realPayment:false};
+            writeFileSync('.validation/'+mode+'.log',text);
+            writeFileSync('.validation/'+mode+'.json',JSON.stringify(result));
+            console.log(JSON.stringify(result));
+          }
+          try {
+            writeFileSync(path,execFileSync('git',['show','9cfcda622b8e7757a302c586c2a0f0b8aedce9ba:'+path]));
+            verify('original',1,4,5);
+          } finally {writeFileSync(path,fixed);}
+          execFileSync('git',['diff','--exit-code'],{stdio:'inherit'});
+          verify('fixed',0,9,0);
+          DURATION_REPLAY_JS
+      - run: npm test
+      - run: npm run build
+      - name: Record unchanged production dependency findings
+        run: |
+          node --input-type=module <<'DURATION_AUDIT_JS'
+          import assert from 'node:assert/strict';
+          import {writeFileSync} from 'node:fs';
+          import {spawnSync} from 'node:child_process';
+          const q=spawnSync('npm',['audit','--omit=dev','--json'],{encoding:'utf8'});
+          assert.equal(q.signal,null);assert.equal(q.status,1);
+          const result=JSON.parse(q.stdout);
+          assert.deepEqual(result.metadata.vulnerabilities,{info:0,low:0,moderate:0,high:2,critical:0,total:2});
+          writeFileSync('.validation/audit.json',JSON.stringify(result));
+          console.log(JSON.stringify({existingProductionAudit:true,high:2,remediated:false,canonicalRequiresAuditZero:false}));
+          DURATION_AUDIT_JS
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
+      - name: Save actual milestone duration build evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: milestone-duration-evidence
+          include-hidden-files: true
+          path: |
+            .validation/
+            dist/
+            src/lib/task-milestone-escrow.ts
+            tests/milestone-duration.test.ts
