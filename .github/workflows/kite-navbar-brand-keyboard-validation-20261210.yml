@@ -30,12 +30,13 @@ jobs:
         run: |
           node --input-type=module <<'DETAIL_KEYBOARD_AUDIT_JS'
           import assert from 'node:assert/strict';
-          import {writeFileSync} from 'node:fs';
+          import {mkdirSync,writeFileSync} from 'node:fs';
           import {spawnSync} from 'node:child_process';
           const q=spawnSync('npm',['audit','--omit=dev','--json'],{encoding:'utf8'});
           assert.equal(q.signal,null);assert.equal(q.status,1);
           const result=JSON.parse(q.stdout);
           assert.deepEqual(result.metadata.vulnerabilities,{info:0,low:0,moderate:0,high:2,critical:0,total:2});
+          mkdirSync('.validation',{recursive:true});
           writeFileSync('.validation/audit.json',JSON.stringify(result));
           console.log(JSON.stringify({existingProductionAudit:true,high:2,remediated:false,canonicalRequiresAuditZero:false}));
           DETAIL_KEYBOARD_AUDIT_JS
