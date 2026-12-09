@@ -1,0 +1,79 @@
+name: Exact navbar brand keyboard source validation
+
+on:
+  push:
+    branches: [codex/validate-navbar-brand-keyboard-20261210]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: dcd52ea6f190888826e2378835c6c445ddf9454f
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "dcd52ea6f190888826e2378835c6c445ddf9454f"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - name: Verify browser regression syntax
+        run: node --check tests/browser/navbar-brand-keyboard.mjs
+      - run: npm test
+      - run: npm run build
+      - name: Record unchanged production dependency findings
+        run: |
+          node --input-type=module <<'DETAIL_KEYBOARD_AUDIT_JS'
+          import assert from 'node:assert/strict';
+          import {writeFileSync} from 'node:fs';
+          import {spawnSync} from 'node:child_process';
+          const q=spawnSync('npm',['audit','--omit=dev','--json'],{encoding:'utf8'});
+          assert.equal(q.signal,null);assert.equal(q.status,1);
+          const result=JSON.parse(q.stdout);
+          assert.deepEqual(result.metadata.vulnerabilities,{info:0,low:0,moderate:0,high:2,critical:0,total:2});
+          writeFileSync('.validation/audit.json',JSON.stringify(result));
+          console.log(JSON.stringify({existingProductionAudit:true,high:2,remediated:false,canonicalRequiresAuditZero:false}));
+          DETAIL_KEYBOARD_AUDIT_JS
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
+      - name: Verify compiled navigation controls
+        run: |
+          node --input-type=module <<'NAVBAR_BUILD_JS'
+          import assert from 'node:assert/strict';
+          import {readdirSync,readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+          import {createHash} from 'node:crypto';
+          mkdirSync('.validation',{recursive:true});
+          const files=readdirSync('dist/assets');
+          const scripts=files.filter(x=>x.endsWith('.js')).map(x=>readFileSync('dist/assets/'+x,'utf8')).join('\n');
+          const styles=files.filter(x=>x.endsWith('.css')).map(x=>readFileSync('dist/assets/'+x,'utf8')).join('\n');
+          assert(scripts.includes('Back to Services Directory'));assert(styles.includes('.brand:focus-visible'));
+          const result={actualCompiledBrandLabel:true,actualCompiledFocusCSS:true,browserExecutedInThisLinuxJob:false,
+            browserFixtureSHA256:createHash('sha256').update(readFileSync('tests/browser/navbar-brand-keyboard.mjs')).digest('hex')};
+          writeFileSync('.validation/build.json',JSON.stringify(result));console.log(JSON.stringify(result));
+          NAVBAR_BUILD_JS
+      - name: Save actual navbar brand keyboard build evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: navbar-brand-keyboard-evidence
+          include-hidden-files: true
+          path: |
+            .validation/
+            dist/
+            src/components/common/Navbar.tsx
+            src/styles/index.css
+            tests/browser/navbar-brand-keyboard.mjs
