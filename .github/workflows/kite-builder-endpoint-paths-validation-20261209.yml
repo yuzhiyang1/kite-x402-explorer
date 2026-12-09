@@ -1,0 +1,81 @@
+name: Exact Builder endpoint paths source validation
+
+on:
+  push:
+    branches: [codex/validate-builder-endpoint-paths-20261209]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: c3a0ca7ba7101ecc64f2e62e783864614bc5109f
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "c3a0ca7ba7101ecc64f2e62e783864614bc5109f"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - name: Run focused Builder path regressions
+        run: |
+          node --input-type=module <<'BUILDER_ENDPOINT_PATHS_FOCUSED_JS'
+          import assert from 'node:assert/strict';
+          import {createHash} from 'node:crypto';
+          import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+          import {spawnSync} from 'node:child_process';
+          mkdirSync('.validation',{recursive:true});
+          const fixture='tests/builder-endpoint-path.test.ts';
+          const q=spawnSync('node',['--import','tsx','--test',fixture],{encoding:'utf8'});
+          process.stdout.write(q.stdout);process.stderr.write(q.stderr);
+          assert.equal(q.signal,null);assert.equal(q.status,0);
+          const log=q.stdout+q.stderr;
+          for(const [key,n] of [['tests',6],['pass',6],['fail',0],['skipped',0],['cancelled',0]]) assert.match(log,new RegExp('^# '+key+' '+n+'$','m'));
+          const result={source:'c3a0ca7ba7101ecc64f2e62e783864614bc5109f',fixtureSHA256:createHash('sha256').update(readFileSync(fixture)).digest('hex'),tests:6,pass:6,fail:0,skip:0,realPayment:false,browserExecutedHere:false};
+          writeFileSync('.validation/focused.log',log);
+          writeFileSync('.validation/focused.json',JSON.stringify(result));
+          console.log(JSON.stringify(result));
+          BUILDER_ENDPOINT_PATHS_FOCUSED_JS
+      - run: npm test
+      - run: npm run build
+      - name: Record unchanged production dependency findings
+        run: |
+          node --input-type=module <<'BUILDER_ENDPOINT_PATHS_AUDIT_JS'
+          import assert from 'node:assert/strict';
+          import {writeFileSync} from 'node:fs';
+          import {spawnSync} from 'node:child_process';
+          const q=spawnSync('npm',['audit','--omit=dev','--json'],{encoding:'utf8'});
+          assert.equal(q.signal,null);assert.equal(q.status,1);
+          const result=JSON.parse(q.stdout);
+          assert.deepEqual(result.metadata.vulnerabilities,{info:0,low:0,moderate:0,high:2,critical:0,total:2});
+          writeFileSync('.validation/audit.json',JSON.stringify(result));
+          console.log(JSON.stringify({existingProductionAudit:true,high:2,remediated:false,canonicalRequiresAuditZero:false}));
+          BUILDER_ENDPOINT_PATHS_AUDIT_JS
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
+      - name: Save actual Builder endpoint paths build evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: builder-endpoint-paths-evidence
+          include-hidden-files: true
+          path: |
+            .validation/
+            dist/
+            src/components/builder/ManifestBuilderView.tsx
+            src/lib/builder-endpoint-path.ts
+            tests/builder-endpoint-path.test.ts
