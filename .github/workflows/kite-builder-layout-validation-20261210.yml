@@ -124,6 +124,7 @@ jobs:
                   (reports/('browser-'+mode+'.log')).write_text(text, encoding='utf-8')
                   assert '### Result\n' in text
                   d = json.JSONDecoder().raw_decode(text.split('### Result\n', 1)[1].lstrip())[0]
+                  print('BUILDER_LAYOUT_DIAGNOSTIC '+json.dumps(dict(mode=mode, result=d)), flush=True)
                   assert len(d['results']) == d['passed'] == 7 and d['failed'] == 0
                   assert not d['pageErrors'] and d['actualAppBuilder'] and not d['componentsOrStylesReplaced']
                   assert not d['realWalletRPCSigningOrPayment']
