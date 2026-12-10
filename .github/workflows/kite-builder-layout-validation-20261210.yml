@@ -14,9 +14,9 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 57abc478894bc292dd38760cfe6ced401e77cb28
+          ref: e534a8185eec0c58489fda02ccaeb54b2be085a6
       - name: Verify exact reviewed source
-        run: test "$(git rev-parse HEAD)" = "57abc478894bc292dd38760cfe6ced401e77cb28"
+        run: test "$(git rev-parse HEAD)" = "e534a8185eec0c58489fda02ccaeb54b2be085a6"
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '20'
@@ -62,7 +62,7 @@ jobs:
           const files=readdirSync('dist/assets');
           const scripts=files.filter(x=>x.endsWith('.js')).map(x=>readFileSync('dist/assets/'+x,'utf8')).join('\n');
           const styles=files.filter(x=>x.endsWith('.css')).map(x=>readFileSync('dist/assets/'+x,'utf8')).join('\n');
-          for(const label of ['builder-layout-columns','builder-endpoint','builder-card-toolbar','builder-action-grid']) assert(scripts.includes(label));
+          for(const label of ['builder-preset-toolbar','builder-layout-columns','builder-endpoint','builder-card-toolbar','builder-action-grid']) assert(scripts.includes(label));
           assert(styles.replace(/\s+/g,'').includes('minmax(min(100%,480px),1fr)'));
           assert(styles.includes('.builder-network-card'));
           const result={actualCompiledBuilderLayout:true,browserExecutedInThisLinuxJob:true,
@@ -71,7 +71,7 @@ jobs:
           NAVBAR_BUILD_JS
       - name: Replay actual builder layout in development and production
         env:
-          SOURCE_SHA: 57abc478894bc292dd38760cfe6ced401e77cb28
+          SOURCE_SHA: e534a8185eec0c58489fda02ccaeb54b2be085a6
         run: |
           python3 - <<'BUILDER_LAYOUT_BROWSER_PY'
           """Linux在开发与真实生产预览重放相同七个控件用例，不修改生产实现。"""
