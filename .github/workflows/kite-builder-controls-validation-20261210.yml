@@ -142,7 +142,7 @@ jobs:
                   log.close()
           assert results[0]['initialYamlSHA256'] == results[1]['initialYamlSHA256']
           assert results[0]['controlGeometry'] == results[1]['controlGeometry'] and len(results[0]['controlGeometry']) == 12
-          assert [(r['name'],r['width'],r['passed']) for r in results[0]['results']] == [(r['name'],r['width'],r['passed']) for r in results[1]['results']]
+          assert results[0]['results'] == results[1]['results']
           BUILDER_CONTROL_BROWSER_PY
       - name: Save actual builder controls build evidence
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
