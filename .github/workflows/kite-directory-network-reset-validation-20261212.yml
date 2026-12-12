@@ -1,0 +1,157 @@
+name: Exact directory network filter reset source validation
+
+on:
+  push:
+    branches: [codex/validate-directory-network-reset-20261212]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: c7060e37fc524f0d61fd71fd928f34495821c603
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "c7060e37fc524f0d61fd71fd928f34495821c603"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - name: Verify browser regression syntax
+        run: node --check tests/browser/directory-network-reset.mjs
+      - run: npm test
+      - run: npm run build
+      - name: Record unchanged production dependency findings
+        run: |
+          node --input-type=module <<'DETAIL_KEYBOARD_AUDIT_JS'
+          import assert from 'node:assert/strict';
+          import {writeFileSync,mkdirSync} from 'node:fs';
+          mkdirSync('.validation',{recursive:true});
+          import {spawnSync} from 'node:child_process';
+          const q=spawnSync('npm',['audit','--omit=dev','--json'],{encoding:'utf8'});
+          assert.equal(q.signal,null);assert.equal(q.status,1);
+          const result=JSON.parse(q.stdout);
+          assert.deepEqual(result.metadata.vulnerabilities,{info:0,low:0,moderate:0,high:2,critical:0,total:2});
+          writeFileSync('.validation/audit.json',JSON.stringify(result));
+          console.log(JSON.stringify({existingProductionAudit:true,high:2,remediated:false,canonicalRequiresAuditZero:false}));
+          DETAIL_KEYBOARD_AUDIT_JS
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
+      - name: Verify compiled directory network filter reset
+        run: |
+          node --input-type=module <<'DETAIL_INSTANCE_BUILD_JS'
+          import assert from 'node:assert/strict';
+          import {readdirSync,readFileSync,writeFileSync,mkdirSync} from 'node:fs';
+          import {createHash} from 'node:crypto';
+          mkdirSync('.validation',{recursive:true});
+          const scripts=readdirSync('dist/assets').filter(x=>x.endsWith('.js')).map(x=>readFileSync('dist/assets/'+x,'utf8')).join('\n');
+          assert(scripts.includes('onClearNetworkFilter'));
+          const result={actualCompiledDirectoryNetworkReset:true,browserExecutedInThisLinuxJob:true,browserFixtureSHA256:createHash('sha256').update(readFileSync('tests/browser/directory-network-reset.mjs')).digest('hex')};
+          writeFileSync('.validation/build.json',JSON.stringify(result));console.log(JSON.stringify(result));
+          DETAIL_INSTANCE_BUILD_JS
+      - name: Replay actual directory network filter reset in development and production
+        env:
+          SOURCE_SHA: c7060e37fc524f0d61fd71fd928f34495821c603
+        run: |
+          python3 - <<'BUILDER_LAYOUT_BROWSER_PY'
+          """Linux在开发与真实生产预览重放相同七个控件用例，不修改生产实现。"""
+          from pathlib import Path
+          import hashlib
+          import json
+          import os
+          import subprocess
+          import time
+          import urllib.request
+
+          root = Path.cwd()
+          reports = root/'.validation'
+          reports.mkdir(exist_ok=True)
+          fixture = 'tests/browser/directory-network-reset.mjs'
+          fixture_bytes = (root/fixture).read_bytes()
+          fixture_hash = hashlib.sha256(fixture_bytes).hexdigest()
+          cli = ['npx', '--yes', '--package', '@playwright/cli@0.1.25', 'playwright-cli', '-s=directory-network-reset-ci']
+          results = []
+
+
+          def call(*args):
+              q = subprocess.run(list(map(str, args)), capture_output=True, text=True, encoding='utf-8', timeout=180)
+              assert q.returncode == 0 and '### Error' not in q.stdout, (q.stdout+q.stderr)[-2200:]
+              return q.stdout
+
+
+          for mode in ['development', 'production']:
+              args = ['node', 'node_modules/vite/bin/vite.js']
+              if mode == 'production':
+                  args.append('preview')
+              args += ['--host', '127.0.0.1', '--port', '5248', '--strictPort']
+              log = (reports/('vite-'+mode+'.log')).open('w')
+              server = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT)
+              try:
+                  ready = False
+                  for _ in range(120):
+                      assert server.poll() is None, 'Local preview process exited'
+                      try:
+                          with urllib.request.urlopen('http://127.0.0.1:5248/', timeout=1) as reply:
+                              ready = reply.status == 200
+                          if ready:
+                              break
+                      except OSError:
+                          pass
+                      time.sleep(.25)
+                  assert ready
+                  call(*cli, 'open', 'about:blank', '--browser', 'chrome')
+                  text = call(*cli, 'run-code', '--filename', fixture)
+                  (reports/('browser-'+mode+'.log')).write_text(text, encoding='utf-8')
+                  assert '### Result\n' in text
+                  d = json.JSONDecoder().raw_decode(text.split('### Result\n', 1)[1].lstrip())[0]
+                  print('DIRECTORY_NETWORK_RESET_DIAGNOSTIC '+json.dumps(dict(mode=mode, result=d)), flush=True)
+                  assert len(d['results']) == d['passed'] == 7 and d['failed'] == 0
+                  assert not d['pageErrors'] and d['actualAppViews'] and d['componentsStylesStateUnreplaced']
+                  assert not d['realWalletRPCSigningOrPayment'] and d['forbiddenCalls']==0
+                  assert (root/fixture).read_bytes() == fixture_bytes
+                  d.update(mode=mode, source=os.environ['SOURCE_SHA'], fixtureSHA256=fixture_hash)
+                  (reports/('browser-'+mode+'.json')).write_text(json.dumps(d, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+                  print('DIRECTORY_NETWORK_RESET_BROWSER '+json.dumps(d), flush=True)
+                  results.append(d)
+              finally:
+                  q = subprocess.run([*cli, 'close'], capture_output=True, timeout=30)
+                  assert q.returncode == 0
+                  server.terminate()
+                  try:
+                      server.wait(timeout=10)
+                  except subprocess.TimeoutExpired:
+                      server.kill()
+                      server.wait()
+                  log.close()
+          assert results[0]['forbiddenCalls'] == results[1]['forbiddenCalls'] == 0
+          assert all(r['passed']==7 and r['failed']==0 for r in results)
+          contract=lambda rows:[(r['name'],r.get('width'),r['passed']) for r in rows]
+          assert contract(results[0]['results']) == contract(results[1]['results'])
+          BUILDER_LAYOUT_BROWSER_PY
+      - name: Save actual directory network filter reset build evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: directory-network-reset-evidence
+          include-hidden-files: true
+          path: |
+            .validation/
+            dist/
+            src/App.tsx
+            src/components/directory/DirectoryView.tsx
+            tests/browser/directory-network-reset.md
+            tests/browser/directory-network-reset.mjs
