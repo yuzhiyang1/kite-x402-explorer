@@ -1,0 +1,137 @@
+name: Exact Playground directory snapshot validation
+
+on:
+  push:
+    branches: [codex/validate-playground-directory-refresh-20261215]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 5dc9af9d13fd3487989ce9c28a944350b6255e90
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "5dc9af9d13fd3487989ce9c28a944350b6255e90"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Install Chromium for browser tests
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Verify demo and diagnostics in Chromium
+        run: npm run test:e2e
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Report packaged JavaScript and CSS sizes
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/report-bundle-size.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
+      - name: Audit production dependencies without findings
+        run: |
+          mkdir -p .validation
+          npm audit --omit=dev --json > .validation/audit.json
+      - name: Replay actual Playground directory refresh in development and production
+        run: |
+          cat > .validation/replay.mjs <<'PLAYGROUND_DIRECTORY_REPLAY_JS'
+          // Linux也执行同一真实App回归；所有目录/健康流量由公共fixture隔离。
+          import assert from 'node:assert/strict';
+          import { spawn } from 'node:child_process';
+          import { once } from 'node:events';
+          import { openSync, closeSync, writeFileSync } from 'node:fs';
+          import { setTimeout as delay } from 'node:timers/promises';
+          import { chromium } from '@playwright/test';
+          import { runPlaygroundDirectoryRefresh } from '../tests/browser/playground-directory-refresh.mjs';
+          const browser = await chromium.launch({ headless: true });
+          try {
+            for (const mode of ['development', 'production']) {
+              const fd = openSync(`.validation/${mode}-server.log`, 'w');
+              const server = spawn(process.execPath, ['node_modules/vite/bin/vite.js',
+                ...(mode === 'production' ? ['preview'] : []), '--host', '127.0.0.1', '--port', '5258', '--strictPort'],
+                { stdio: ['ignore', fd, fd] });
+              try {
+                await once(server, 'spawn');
+                const deadline = Date.now() + 20000;
+                while (true) {
+                  assert.equal(server.exitCode, null, 'own local server remains alive');
+                  try {
+                    const response = await fetch('http://127.0.0.1:5258/', { signal: AbortSignal.timeout(500) });
+                    if (response.ok) break;
+                  } catch {}
+                  assert(Date.now() < deadline, 'own server became ready');
+                  await delay(100);
+                }
+                const context = await browser.newContext({ serviceWorkers: 'block', viewport: { width: 1365, height: 1000 } });
+                try {
+                  const report = await runPlaygroundDirectoryRefresh(await context.newPage(), 'http://127.0.0.1:5258');
+                  report.mode = mode;
+                  report.browserVersion = browser.version();
+                  writeFileSync(`.validation/linux-${mode}.json`, JSON.stringify(report));
+                  assert.equal(report.passed, 7);
+                  assert.equal(report.failed, 0);
+                  assert.deepEqual(report.pageErrors, []);
+                  assert.equal(report.forbiddenCalls, 0);
+                  assert.equal(report.actualAppAndComponentsUnreplaced, true);
+                  assert.equal(report.temporarySandboxKeyReadOrExported, false);
+                  console.log(JSON.stringify({ playgroundDirectoryRefresh: true, mode, passed: 7, failed: 0, realPayment: false }));
+                } finally { await context.close(); }
+              } finally {
+                if (server.exitCode === null) {
+                  server.kill('SIGTERM');
+                  await Promise.race([once(server, 'exit'), delay(5000)]);
+                  if (server.exitCode === null) { server.kill('SIGKILL'); await once(server, 'exit'); }
+                }
+                closeSync(fd);
+              }
+            }
+          } finally { await browser.close(); }
+          PLAYGROUND_DIRECTORY_REPLAY_JS
+          node .validation/replay.mjs
+      - name: Record exact source and actual build hashes
+        run: |
+          node --input-type=module <<'PLAYGROUND_DIRECTORY_BINDING_JS'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+          const digest = p => createHash('sha256').update(readFileSync(p)).digest('hex');
+          const sourcePaths = ["README.md", "src/App.tsx", "tests/browser/playground-directory-refresh.md", "tests/browser/playground-directory-refresh.mjs", "tests/e2e/playground-directory-refresh.spec.ts", "package.json", "package-lock.json", ".github/workflows/ci.yml"];
+          const all = p => readdirSync(p,{withFileTypes:true}).flatMap(d=>d.isDirectory()?all(`${p}/${d.name}`):[`${p}/${d.name}`]);
+          const result = { source: execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),
+            tree: execFileSync('git',['rev-parse','HEAD^{tree}'],{encoding:'utf8'}).trim(),
+            sourceSHA256: Object.fromEntries(sourcePaths.map(p=>[p,digest(p)])),
+            buildSHA256: Object.fromEntries(all('dist').map(p=>[p,digest(p)])),
+            extraEvidenceReadsOrExportsSandboxKey: false, extraEvidenceInvokesRealWalletRPCOrPayment: false };
+          writeFileSync('.validation/binding.json',JSON.stringify(result));
+          console.log(JSON.stringify(result));
+          PLAYGROUND_DIRECTORY_BINDING_JS
+      - name: Save exact Playground directory snapshot evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: playground-directory-refresh-evidence
+          include-hidden-files: true
+          path: |
+            .validation/
+            dist/
+            README.md
+            src/App.tsx
+            tests/browser/playground-directory-refresh.md
+            tests/browser/playground-directory-refresh.mjs
+            tests/e2e/playground-directory-refresh.spec.ts
+            package.json
+            package-lock.json
+            .github/workflows/ci.yml
