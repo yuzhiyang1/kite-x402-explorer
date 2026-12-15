@@ -1,0 +1,109 @@
+name: Exact Agent Tool request metadata validation
+
+on:
+  push:
+    branches: [codex/validate-agent-request-metadata-20261215]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: e11280a9263e388237759bc2ac03fca5ba0ac79d
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "e11280a9263e388237759bc2ac03fca5ba0ac79d"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Install Chromium for browser tests
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Verify demo and diagnostics in Chromium
+        run: npm run test:e2e
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Report packaged JavaScript and CSS sizes
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/report-bundle-size.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
+      - name: Audit production dependencies without findings
+        run: |
+          mkdir -p .validation
+          npm audit --omit=dev --json > .validation/audit.json
+      - name: Typecheck actual generated Agent Tool examples
+        run: |
+          node --import tsx --input-type=module - .validation/generated node_modules/typescript/bin/tsc node_modules/@types <<'AGENT_METADATA_TYPES_JS'
+          // 验证实际生成片段的完整类型，不调用工具execute或访问网络。
+          import { buildAgentToolSnippet } from './src/lib/agent-tool-snippet.ts';
+          import { mkdirSync, writeFileSync } from 'node:fs';
+          import { spawnSync } from 'node:child_process';
+          import assert from 'node:assert/strict';
+          const [output, compiler, types] = process.argv.slice(2);
+          mkdirSync(output, { recursive: true });
+          const service = { schema: 1, name: 'metadata-demo', display_name: 'Demo', description: 'Offline fixture', maintainer: { github: 'demo' }, status: 'testnet', base_url: 'https://metadata.example.invalid', network: 'eip155:2368', pay_to: '0x1111111111111111111111111111111111111111', upstream: { name: 'demo', url: 'https://example.invalid' }, endpoints: [], categories: ['other'] };
+          const examples = [
+            { method: 'POST', query: { locale: 'pt BR' }, headers: { 'content-type': 'application/vnd.demo+json' }, body: { prompt: 'example' } },
+            { method: 'GET', query: { q: 'example' }, headers: { Accept: 'application/json' } },
+            { method: 'PATCH', query: {}, headers: { 'X-Demo-Mode': 'offline', 'X-PAYMENT': 'local-placeholder' }, body: { prompt: 'example' } },
+            { method: 'GET' },
+          ];
+          const paths = examples.map(({ method, ...example_request }, i) => {
+            const file = `${output}/snippet-${i}.ts`;
+            writeFileSync(file, buildAgentToolSnippet(service, { method, path: '/v1/demo', summary: 'Demo', price_usd: '0.001', example_request }));
+            return file;
+          });
+          const args = [compiler, '--noEmit', '--strict', '--target', 'ES2022', '--module', 'ESNext', '--moduleResolution', 'Bundler', '--lib', 'ES2022,DOM', '--skipLibCheck', '--typeRoots', types, ...paths];
+          const result = spawnSync(process.execPath, args, { encoding: 'utf8' });
+          assert.equal(result.signal, null);
+          assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
+          console.log(JSON.stringify({ actualGeneratedSnippetsTypechecked: paths.length, executeCalled: false, realNetworkOrPayment: false }));
+          AGENT_METADATA_TYPES_JS
+      - name: Record exact source and actual build hashes
+        run: |
+          node --input-type=module <<'AGENT_METADATA_BINDING_JS'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+          const digest = p => createHash('sha256').update(readFileSync(p)).digest('hex');
+          const sourcePaths = ["README.md", "src/lib/agent-tool-snippet.ts", "tests/agent-tool-request-metadata.test.ts", "package.json", "package-lock.json", ".github/workflows/ci.yml"];
+          const all = p => readdirSync(p,{withFileTypes:true}).flatMap(d=>d.isDirectory()?all(`${p}/${d.name}`):[`${p}/${d.name}`]);
+          const result = {
+            source: execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),
+            tree: execFileSync('git',['rev-parse','HEAD^{tree}'],{encoding:'utf8'}).trim(),
+            sourceSHA256: Object.fromEntries(sourcePaths.map(p=>[p,digest(p)])),
+            buildSHA256: Object.fromEntries(all('dist').map(p=>[p,digest(p)])),
+            realWalletOrPaymentInvokedByExtraEvidence: false,
+          };
+          writeFileSync('.validation/binding.json',JSON.stringify(result));
+          console.log(JSON.stringify(result));
+          AGENT_METADATA_BINDING_JS
+      - name: Save exact source request metadata evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: agent-request-metadata-evidence
+          include-hidden-files: true
+          path: |
+            .validation/
+            dist/
+            README.md
+            src/lib/agent-tool-snippet.ts
+            tests/agent-tool-request-metadata.test.ts
+            package.json
+            package-lock.json
+            .github/workflows/ci.yml
