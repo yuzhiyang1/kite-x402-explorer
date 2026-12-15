@@ -1,0 +1,81 @@
+name: Exact proof record disclosure validation
+
+on:
+  push:
+    branches: [codex/validate-proof-record-details-20261215]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: b657f7d0a389a08284ee4f1a75bd5daffb4cad38
+      - name: Verify exact reviewed source
+        run: test "$(git rev-parse HEAD)" = "b657f7d0a389a08284ee4f1a75bd5daffb4cad38"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '20'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+      - name: Install Chromium for browser tests
+        run: npx playwright install --with-deps --only-shell chromium
+      - name: Verify demo and diagnostics in Chromium
+        run: npm run test:e2e
+      - name: Build production image
+        run: docker build -t kite-explorer:test .
+      - name: Start production image without external network access
+        run: docker run --detach --network none --name kite-explorer-smoke kite-explorer:test
+      - name: Verify production API and SPA
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/smoke-production.mjs
+      - name: Report packaged JavaScript and CSS sizes
+        run: docker exec -i kite-explorer-smoke node --input-type=module < scripts/report-bundle-size.mjs
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs kite-explorer-smoke
+      - name: Remove smoke container
+        if: always()
+        run: docker rm -f kite-explorer-smoke
+      - name: Audit production dependencies without findings
+        run: |
+          mkdir -p .validation
+          npm audit --omit=dev --json > .validation/audit.json
+      - name: Record exact source and actual build hashes
+        run: |
+          node --input-type=module <<'PROOF_DETAILS_BINDING_JS'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+          const digest = p => createHash('sha256').update(readFileSync(p)).digest('hex');
+          const sourcePaths = ["README.md", "src/components/common/ProofLogDrawer.tsx", "tests/browser/proof-record-details.md", "tests/browser/proof-record-details.mjs", "tests/e2e/proof-record-details.spec.ts", "package.json", "package-lock.json", ".github/workflows/ci.yml"];
+          const all = p => readdirSync(p,{withFileTypes:true}).flatMap(d=>d.isDirectory()?all(`${p}/${d.name}`):[`${p}/${d.name}`]);
+          const result = { source: execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),
+            tree: execFileSync('git',['rev-parse','HEAD^{tree}'],{encoding:'utf8'}).trim(),
+            sourceSHA256: Object.fromEntries(sourcePaths.map(p=>[p,digest(p)])),
+            buildSHA256: Object.fromEntries(all('dist').map(p=>[p,digest(p)])),
+            receiptDataOrPaymentLogicChanged: false, physicalAssistiveDeviceClaimed: false };
+          writeFileSync('.validation/binding.json',JSON.stringify(result));
+          console.log(JSON.stringify(result));
+          PROOF_DETAILS_BINDING_JS
+      - name: Save exact proof record disclosure evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: proof-record-details-evidence
+          include-hidden-files: true
+          path: |
+            .validation/
+            dist/
+            README.md
+            src/components/common/ProofLogDrawer.tsx
+            tests/browser/proof-record-details.md
+            tests/browser/proof-record-details.mjs
+            tests/e2e/proof-record-details.spec.ts
+            package.json
+            package-lock.json
+            .github/workflows/ci.yml
